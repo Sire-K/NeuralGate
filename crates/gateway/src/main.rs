@@ -9,13 +9,14 @@ use axum::{
 use neuralgate_dsl::{compile, eval, Decision, Program, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use std::{collections::HashMap, env, sync::Arc, time::Instant};
+use std::{collections::HashMap, env, sync::Arc, time::{Duration, Instant}};
 
 #[derive(Clone)]
 struct AppState {
     program: Arc<Program>,
     http_client: reqwest::Client,
     routes: HashMap<String, String>,
+    classify_url: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,6 +34,14 @@ struct ChatCompletionRequest {
     extra: HashMap<String, JsonValue>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ClassifyResponse {
+    intent: String,
+    #[serde(rename = "unsafe")]
+    is_unsafe: bool,
+    device: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct ErrorResponse {
     error: String,
@@ -43,6 +52,9 @@ struct ErrorResponse {
 async fn main() {
     let policy_src = env::var("NEURALGATE_POLICY").unwrap_or_else(|_| {
         r#"
+            IF unsafe == true THEN
+                DENY "policy_violation"
+            END
             LET is_heavy = tokens > 1000 OR intent == "code"
             IF is_heavy THEN
                 ROUTE "rtx5050-qwen3b"
@@ -67,10 +79,14 @@ async fn main() {
             .unwrap_or_else(|_| "http://127.0.0.1:8002/v1/chat/completions".to_string()),
     );
 
+    let classify_url = env::var("CLASSIFY_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8002/classify".to_string());
+
     let state = AppState {
         program: Arc::new(program),
         http_client: reqwest::Client::new(),
         routes,
+        classify_url,
     };
 
     let app = Router::new()
@@ -114,6 +130,37 @@ fn infer_intent_heuristic(messages: &[ChatMessage]) -> String {
     }
 }
 
+async fn classify_with_npu(
+    client: &reqwest::Client,
+    classify_url: &str,
+    messages: &[ChatMessage],
+) -> (String, bool, String) {
+    let text = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+
+    let res = client
+        .post(classify_url)
+        .timeout(Duration::from_millis(250))
+        .json(&serde_json::json!({ "text": text }))
+        .send()
+        .await;
+
+    if let Ok(resp) = res {
+        if resp.status().is_success() {
+            if let Ok(parsed) = resp.json::<ClassifyResponse>().await {
+                let src = parsed.device.unwrap_or_else(|| "NPU".to_string());
+                return (parsed.intent, parsed.is_unsafe, src);
+            }
+        }
+    }
+
+    (infer_intent_heuristic(messages), false, "heuristic-fallback".to_string())
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     _headers: HeaderMap,
@@ -121,12 +168,14 @@ async fn chat_completions(
 ) -> Response {
     let start = Instant::now();
     let tokens = estimate_tokens(&req.messages);
-    let intent = infer_intent_heuristic(&req.messages);
+    let (intent, is_unsafe, classifier_src) =
+        classify_with_npu(&state.http_client, &state.classify_url, &req.messages).await;
     let is_stream = req.stream.unwrap_or(false);
 
     let mut inputs = HashMap::new();
     inputs.insert("tokens".to_string(), Value::Int(tokens));
     inputs.insert("intent".to_string(), Value::Str(intent.clone()));
+    inputs.insert("unsafe".to_string(), Value::Bool(is_unsafe));
 
     let decision = match eval(&state.program, inputs) {
         Ok(d) => d,
@@ -145,7 +194,7 @@ async fn chat_completions(
     let target = match decision {
         Some(Decision::Deny { reason }) => {
             println!(
-                "policy_eval_us={} decision=DENY reason={reason} tokens={tokens} intent={intent}",
+                "policy_eval_us={} decision=DENY reason={reason} tokens={tokens} intent={intent} unsafe={is_unsafe} classifier={classifier_src}",
                 start.elapsed().as_micros()
             );
             return (
@@ -184,7 +233,10 @@ async fn chat_completions(
     if let Some(model) = &req.model {
         payload["model"] = JsonValue::String(model.clone());
     }
-    if let (Some(dst_obj), serde_json::Value::Object(src_obj)) = (payload.as_object_mut(), &JsonValue::Object(req.extra.into_iter().collect())) {
+    if let (Some(dst_obj), serde_json::Value::Object(src_obj)) = (
+        payload.as_object_mut(),
+        &JsonValue::Object(req.extra.into_iter().collect()),
+    ) {
         for (k, v) in src_obj {
             dst_obj.insert(k.clone(), v.clone());
         }
@@ -194,7 +246,7 @@ async fn chat_completions(
         Ok(res) => res,
         Err(err) => {
             println!(
-                "target={target} eval_us={eval_us} total_ms={} status=UPSTREAM_ERR err={err}",
+                "target={target} classifier={classifier_src} eval_us={eval_us} total_ms={} status=UPSTREAM_ERR err={err}",
                 start.elapsed().as_millis()
             );
             return (
@@ -220,7 +272,7 @@ async fn chat_completions(
         }
         let stream = upstream_res.bytes_stream();
         println!(
-            "target={target} stream=true eval_us={eval_us} ttfb_ms={} status={}",
+            "target={target} classifier={classifier_src} stream=true eval_us={eval_us} ttfb_ms={} status={}",
             start.elapsed().as_millis(),
             status.as_u16()
         );
@@ -232,7 +284,7 @@ async fn chat_completions(
     match upstream_res.bytes().await {
         Ok(body_bytes) => {
             println!(
-                "target={target} stream=false eval_us={eval_us} total_ms={} status={}",
+                "target={target} classifier={classifier_src} stream=false eval_us={eval_us} total_ms={} status={}",
                 start.elapsed().as_millis(),
                 status.as_u16()
             );
@@ -244,7 +296,7 @@ async fn chat_completions(
         }
         Err(err) => {
             println!(
-                "target={target} stream=false eval_us={eval_us} status=BODY_ERR err={err}"
+                "target={target} classifier={classifier_src} stream=false eval_us={eval_us} status=BODY_ERR err={err}"
             );
             (
                 StatusCode::BAD_GATEWAY,
