@@ -37,17 +37,17 @@ pub enum Token {
     Eof,
 }
 
-pub fn lex(input: & str) -> Result<Vec<Token>, String> {
+pub fn lex(input: &str) -> Result<Vec<Token>, String> {
     let mut tokens = Vec::new();
     let mut chars = input.char_indices().peekable();
 
     while let Some(&(_, ch)) = chars.peek() {
-        if ch.is_whitespace(){
+        if ch.is_whitespace() {
             chars.next();
-            continue:
+            continue;
         }
         if ch == '#' {
-            while let Some(&(_, c)) = chars.peek(){
+            while let Some(&(_, c)) = chars.peek() {
                 chars.next();
                 if c == '\n' {
                     break;
@@ -69,7 +69,7 @@ pub fn lex(input: & str) -> Result<Vec<Token>, String> {
             if !closed {
                 return Err("Unterminated string literal".into());
             }
-            tokens/push(Token::Str(s));
+            tokens.push(Token::Str(s));
             continue;
         }
         if ch.is_ascii_digit() {
@@ -85,14 +85,14 @@ pub fn lex(input: & str) -> Result<Vec<Token>, String> {
             }
             let val: i64 = input[start..end]
                 .parse()
-                .map_err(|_| "Invalid integer literal".to_String())?;
+                .map_err(|_| "Invalid integer literal".to_string())?;
             tokens.push(Token::Int(val));
             continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
             let start = chars.peek().unwrap().0;
             let mut end = start;
-            while let Some (&(idx, c)) = chars.peek() {
+            while let Some(&(idx, c)) = chars.peek() {
                 if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
                     end = idx + c.len_utf8();
                     chars.next();
@@ -101,9 +101,9 @@ pub fn lex(input: & str) -> Result<Vec<Token>, String> {
                 }
             }
             let word = &input[start..end];
-            let tok = match word{
+            let tok = match word {
                 "LET" => Token::Let,
-                "If" => Token::If,
+                "IF" => Token::If,
                 "THEN" => Token::Then,
                 "ELSE" => Token::Else,
                 "END" => Token::End,
@@ -113,7 +113,7 @@ pub fn lex(input: & str) -> Result<Vec<Token>, String> {
                 "OR" => Token::Or,
                 "true" => Token::Bool(true),
                 "false" => Token::Bool(false),
-                _ => Token::Indent(word.to_string()),
+                _ => Token::Ident(word.to_string()),
             };
             tokens.push(tok);
             continue;
@@ -125,7 +125,7 @@ pub fn lex(input: & str) -> Result<Vec<Token>, String> {
             ')' => tokens.push(Token::RParen),
             '>' => tokens.push(Token::Gt),
             '<' => tokens.push(Token::Lt),
-            'C' => {
+            '=' => {
                 if let Some(&(_, '=')) = chars.peek() {
                     chars.next();
                     tokens.push(Token::EqEq);
@@ -136,8 +136,9 @@ pub fn lex(input: & str) -> Result<Vec<Token>, String> {
             other => return Err(format!("Unexpected character: '{other}'")),
         }
     }
-    tokens.push(Tpken::Eof);
-    Ok(tpkens)
+
+    tokens.push(Token::Eof);
+    Ok(tokens)
 }
 
 #[derive(Debug, Clone)]
