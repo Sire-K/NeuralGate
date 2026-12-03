@@ -1,0 +1,5 @@
+candle-core
+candle-nn
+anyhow
+serde
+serde_json

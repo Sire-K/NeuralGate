@@ -3,4 +3,7 @@ resolver = "2"
 members = [
 	"crates/dsl",
 	"crates/gateway",
+	"crates/kv-net",
+	"crates/kv-core",
+	"crates/bs-trainer",
 ]

@@ -1,0 +1,28 @@
+FROM rust:1.85-slim AS builder
+
+WORKDIR /usr/src/neuralgate
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates/dsl ./crates/dsl
+COPY crates/gateway ./crates/gateway
+COPY crates/kv-core ./crates/kv-core
+COPY crates/kv-net ./crates/kv-net
+
+RUN cargo build --release -p kv-net
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/src/neuralgate/target/release/kv-net /usr/local/bin/kv-net
+
+ENV CHRONOKV_DATA_DIR=/data
+ENV CHRONOKV_ADDR=0.0.0.0:6379
+
+VOLUME /data
+WORKDIR /data
+EXPOSE 6379
+
+CMD ["kv-net"]
